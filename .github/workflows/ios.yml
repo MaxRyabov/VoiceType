@@ -1,0 +1,49 @@
+name: VoiceType iOS
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'voice/**']
+    paths: ['native/**', 'ci/**', '.github/workflows/ios.yml', 'SHA256SUMS']
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+concurrency:
+  group: ios-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Choose Xcode
+        run: |
+          for dir in /Applications/Xcode_27*.app /Applications/Xcode_26.6.app /Applications/Xcode_26.5.app; do
+            if [[ -d "$dir" && "$dir" != *beta* ]]; then
+              echo "DEVELOPER_DIR=$dir/Contents/Developer" >> "$GITHUB_ENV"
+              break
+            fi
+          done
+      - name: Build device app and test simulator
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p artifacts
+          bash ci/build.sh 2>&1 | tee artifacts/xcode.log
+      - name: Save Xcode results
+        if: always()
+        run: |
+          if [ -d build/Voice.xcresult ]; then
+            ditto -c -k --keepParent build/Voice.xcresult artifacts/Voice.xcresult.zip
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: VoiceType-0.2-${{ github.run_number }}-${{ github.run_attempt }}
+          path: artifacts/
+          retention-days: 7
+          compression-level: 1
