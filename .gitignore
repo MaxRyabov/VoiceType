@@ -1,0 +1,8 @@
+build/
+artifacts/
+private/
+*.p12
+*.mobileprovision
+*.p8
+*.local.xcconfig
+.DS_Store

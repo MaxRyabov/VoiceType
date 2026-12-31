@@ -1,0 +1,618 @@
+diff --git a/App/AppEnvironment.swift b/App/AppEnvironment.swift
+index 8ad568e..48d8eb1 100644
+--- a/App/AppEnvironment.swift
++++ b/App/AppEnvironment.swift
+@@ -81,12 +81,12 @@ enum AppEnvironment {
+         #if DEBUG
+         let audioFile = defaults.string(forKey: "TFAudioFile").map { URL(fileURLWithPath: $0) }
+         let micDelay = Duration.milliseconds(max(0, defaults.integer(forKey: "TFMicDelayMs")))
+-        let engine: EngineSource = defaults.bool(forKey: "TFFakeEngine")
+-            ? .fixed(defaults.string(forKey: "TFFakeText") ?? fakeText) : .parakeet(models.active.usableFolder)
+         #else
+         let audioFile: URL? = nil, micDelay = Duration.zero
+-        let engine = EngineSource.parakeet(models.active.usableFolder)
+         #endif
++        let preferTiny = defaults.object(forKey: "VTUseTiny") as? Bool ?? true
++        let engine: EngineSource = preferTiny || models.multilingual.usableFolder == nil
++            ? .tiny(TinyEngine()) : .parakeet(models.multilingual.usableFolder)
+         let host = SessionHost(history: history, shared: shared, engine: engine, returnDelayMs: returnDelayMs(defaults),
+                                defaults: defaults) {
+             if let audioFile, let file = try? FileAudioSource(url: audioFile, realTime: true, startDelay: micDelay) { return file }
+@@ -97,7 +97,8 @@ enum AppEnvironment {
+         host.openHost = { url, completion in UIApplication.shared.open(url, options: [:]) { completion($0) } }
+         host.onReturned = { AutoReturn.markReturned(to: $0) }
+         host.hasReturned = { AutoReturn.hasReturned(to: $0) }
+-        connect(models, to: host)
++        host.configureVoiceType()
++        host.prepareEngine()
+         routeStart(to: host)
+         for model in models.all { model.resumeIfStarted() }
+         #if DEBUG
+@@ -113,7 +114,8 @@ enum AppEnvironment {
+         dictionary.onChange = { host.dictionary = $0 }
+         let settings = AppSettings(defaults: defaults)
+         settings.apply(to: host)
+-        settings.onChange = { $0.apply(to: host) }
++        host.idleTimeout = 30
++        settings.onChange = { $0.apply(to: host); host.idleTimeout = 30 }
+         host.applyDayRetention() // a day limit also applies with no new take (and each time the app becomes active)
+         host.publish() // keyboards learn at once whether there is a model
+         return (host, models, dictionary, settings)
+diff --git a/App/Models/ModelTransfers.swift b/App/Models/ModelTransfers.swift
+index 81dbf00..b1f0cd0 100644
+--- a/App/Models/ModelTransfers.swift
++++ b/App/Models/ModelTransfers.swift
+@@ -69,7 +69,7 @@ final class ModelTransfers: NSObject, URLSessionDownloadDelegate, Sendable {
+ 
+     private static let log = Logger(subsystem: Brand.bundleID, category: "download")
+ 
+-    static let backgroundID = "io.github.kabrapratik28.thumbfree.models"
++    static let backgroundID = "io.github.maxryabov.voicetype.models"
+     /// Wi-Fi only, the default.
+     static let wifiOnly = ModelTransfers(configuration: configuration(cellular: false), root: AppEnvironment.modelsRoot)
+     /// Any network: "Use mobile data".
+diff --git a/App/Models/NetworkWatch.swift b/App/Models/NetworkWatch.swift
+index 531cee6..e304ab4 100644
+--- a/App/Models/NetworkWatch.swift
++++ b/App/Models/NetworkWatch.swift
+@@ -22,7 +22,7 @@ import Observation
+                 self?.wifi = wifi
+             }
+         }
+-        monitor.start(queue: DispatchQueue(label: "io.github.kabrapratik28.thumbfree.network"))
++        monitor.start(queue: DispatchQueue(label: "io.github.maxryabov.voicetype.network"))
+         self.monitor = monitor
+     }
+ }
+diff --git a/App/Session/SessionHost.swift b/App/Session/SessionHost.swift
+index e708306..6fab1b2 100644
+--- a/App/Session/SessionHost.swift
++++ b/App/Session/SessionHost.swift
+@@ -1,3 +1,4 @@
++import UIKit
+ import AVFoundation
+ import Foundation
+ import Observation
+@@ -204,6 +205,35 @@ import TFCore
+ 
+     /// The live take's length so far, in milliseconds; it keeps the last take's length after a take ends.
+     var recordedMs: Int { capture.recordedMs }
++    private var backgroundID: UIBackgroundTaskIdentifier = .invalid
++    private func releaseBackgroundTime() {
++        guard backgroundID != .invalid else { return }
++        let old = backgroundID
++        backgroundID = .invalid
++        UIApplication.shared.endBackgroundTask(old)
++    }
++
++    private var transient = false
++    private(set) var usesTiny = false
++    var quickStop = true { didSet { defaults.set(quickStop, forKey: "VTQuickStop") } }
++    var techTerms = false { didSet { defaults.set(techTerms, forKey: "VTTechTerms") } }
++
++    func configureVoiceType() {
++        transient = true
++        quickStop = defaults.object(forKey: "VTQuickStop") as? Bool ?? true
++        techTerms = defaults.bool(forKey: "VTTechTerms")
++        usesTiny = transcriber.tinySelected
++        try? shared.write([OutboxItem]())
++    }
++
++    func selectEngine(tiny: Bool, folder: URL?) {
++        guard !modelInUse, tiny != usesTiny, tiny || folder != nil else { return }
++        endSession()
++        usesTiny = tiny
++        defaults.set(tiny, forKey: "VTUseTiny")
++        transcriber.replace(with: tiny ? .tiny(TinyEngine()) : .parakeet(folder))
++        prepareEngine()
++    }
+ 
+     // MARK: The speech model
+ 
+@@ -469,6 +499,10 @@ import TFCore
+     private func createTake(_ id: UUID) -> Bool {
+         status.message = nil
+         messageAt = nil
++        if transient {
++            transcriber.hints = String(dictionary.prefix(32).joined(separator: " ").prefix(512))
++            return true
++        }
+         guard Self.freeBytes() >= 64 << 20 else { // Android's rule: 64 MiB free before a take starts
+             send(.captureFailed(id, .storageFull))
+             return false
+@@ -496,7 +530,7 @@ import TFCore
+         transcriber.loadIfNeeded() // a load that failed earlier in this same session gets a fresh try
+         let live = LiveFeed(transcriber.newTake()) { [weak self] in self?.endTail(id) }
+         do {
+-            try capture.begin(id, wavURL: history.audioURL(for: id), onAudio: live.append)
++            try capture.begin(id, wavURL: transient ? nil : history.audioURL(for: id), onAudio: live.append)
+         } catch {
+             live.cancel()
+             return send(.captureFailed(id, .storageFull))
+@@ -512,6 +546,16 @@ import TFCore
+     private func endTail(_ id: UUID) {
+         guard capture.takeID == id else { return }
+         let done = capture.finish()
++        if transient && quickStop {
++            backgroundID = UIApplication.shared.beginBackgroundTask(withName: "Finish dictation") { [weak self] in
++                Task { @MainActor in
++                    guard let self, self.reducer.state.takeID == id else { return }
++                    try? self.dropOutbox([id])
++                    self.releaseBackgroundTime()
++                }
++            }
++            stopSource()
++        }
+         updateRecord(id) { $0.durationMs = done.samples / 16 }
+         send(.tailDone(id, samples: done.samples, mayHoldSpeech: done.mayHoldSpeech))
+     }
+@@ -550,6 +594,7 @@ import TFCore
+             guard !Task.isCancelled, reducer.state.takeID == id else { return } // the take ended meanwhile: drop its text
+             switch result {
+             case .text(let raw, let text, let speech):
++                let text = transient && techTerms ? Terms.apply(text) : text
+                 let saved = stage(id, raw: raw, text: text)
+                 if saved { textTakes += 1 }
+                 send(.transcriptReady(id, Transcript(text), saved: saved, speech: speech))
+@@ -592,6 +637,7 @@ import TFCore
+ 
+     @discardableResult
+     private func updateRecord(_ id: UUID, _ change: (inout TakeRecord) -> Void) -> Bool {
++        if transient { return true }
+         guard var record = try? history.record(id) else { return false }
+         change(&record)
+         guard (try? history.update(record)) != nil else { return false }
+@@ -601,7 +647,12 @@ import TFCore
+ 
+     private func endTake(_ id: UUID) {
+         if capture.takeID == id { _ = capture.finish() } // a cancel while recording keeps the audio
+-        work?.cancel() // saveOutcome and discard drop the take's engine work
++        if transient {
++            try? dropOutbox([id])
++            releaseBackgroundTime()
++            if quickStop && status.session != .off { stopSource() }
++        }
++        work?.cancel()
+         work = nil
+         live?.cancel() // nothing more of this take reaches the engine
+         live = nil
+@@ -721,6 +772,7 @@ import TFCore
+     }
+ 
+     private func stopSource() {
++        capture.resetPreRoll()
+         if let interruption { NotificationCenter.default.removeObserver(interruption) }
+         interruption = nil
+         source?.stop()
+@@ -839,6 +891,11 @@ extension SessionHost {
+     /// it. Replays are harmless: the reducer drops touches it already saw and events for other takes.
+     func handleCommands(now: Date = Date()) {
+         for command in (try? shared.pendingCommands()) ?? [] {
++            if command.kind == .endSession {
++                try? shared.remove(command)
++                if command.sentAt >= launchedAt, abs(now.timeIntervalSince(command.sentAt)) < 5 { endSession() }
++                continue
++            }
+             if command.kind == .press {
+                 // Proof our keyboard sent it, kept even once the command file is gone (a link naming this take can
+                 // still trust it, once, for 60 s): every press this reads counts, including the ones just below that
+diff --git a/App/Session/TakeCapture.swift b/App/Session/TakeCapture.swift
+index d3da7b3..9e980bd 100644
+--- a/App/Session/TakeCapture.swift
++++ b/App/Session/TakeCapture.swift
+@@ -14,6 +14,7 @@ import TFCore
+ 
+     private(set) var takeID: UUID?
+     private var preRoll = PreRoll()
++    func resetPreRoll() { preRoll = PreRoll() }
+     private var wav: WavWriter?
+     private var onAudio: @MainActor ([Float]) -> Void = { _ in }
+     private var received = 0 // samples in the take so far
+@@ -27,8 +28,8 @@ import TFCore
+     var msSinceSpeech: Int { (received - lastSpeechEnd) / 16 }
+ 
+     /// Starts a take whose WAV, and `onAudio`, begin with the pre-roll.
+-    func begin(_ id: UUID, wavURL: URL, onAudio: @escaping @MainActor ([Float]) -> Void) throws {
+-        wav = try WavWriter(url: wavURL)
++    func begin(_ id: UUID, wavURL: URL?, onAudio: @escaping @MainActor ([Float]) -> Void) throws {
++        wav = try wavURL.map { try WavWriter(url: $0) }
+         takeID = id
+         self.onAudio = onAudio
+         received = 0
+diff --git a/App/Session/Transcriber.swift b/App/Session/Transcriber.swift
+index 053542f..122a1aa 100644
+--- a/App/Session/Transcriber.swift
++++ b/App/Session/Transcriber.swift
+@@ -8,6 +8,7 @@ import TFEngine
+ enum EngineSource: Sendable {
+     /// Parakeet from this folder (v3 when its name says so, else v2). Nil: the model is missing ("No speech model yet.").
+     case parakeet(URL?)
++    case tiny(TinyEngine)
+     /// The same text for every take that holds sound (`-TFFakeEngine` and fast tests).
+     case fixed(String)
+     /// Any engine call (tests: one that counts its calls, waits on cue or throws).
+@@ -53,7 +54,10 @@ enum Transcription: Equatable {
+         self.placementSuite = placementSuite
+     }
+ 
++    var hints = ""
++    var tinySelected: Bool { if case .tiny = source { return true }; return false }
+     var modelID: String {
++        if tinySelected { return "tinyasr-ru" }
+         if case .parakeet(let folder) = source { return Self.variant(of: folder).rawValue }
+         return "fixed-text"
+     }
+@@ -61,6 +65,7 @@ enum Transcription: Equatable {
+     /// The text rules' language: nil for the multilingual model, so the Dictionary changes exact matches only;
+     /// English for everything else.
+     var language: String? {
++        if tinySelected { return "ru" }
+         if case .parakeet(let folder) = source, Self.variant(of: folder) == .v3 { return nil }
+         return "en"
+     }
+@@ -88,7 +93,11 @@ enum Transcription: Equatable {
+     /// delete. What was loaded is dropped, so the next loadIfNeeded() loads this folder. The host calls it between takes.
+     func useModel(_ folder: URL?) {
+         guard case .parakeet(let current) = source, current != folder else { return }
+-        source = .parakeet(folder)
++        replace(with: .parakeet(folder))
++    }
++
++    func replace(with next: EngineSource) {
++        source = next
+         generation += 1
+         engine = nil
+         speechCheck = nil
+@@ -154,6 +163,7 @@ enum Transcription: Equatable {
+         if let loadError { throw loadError }
+         try Task.checkCancellation()
+         switch source {
++        case .tiny(let tiny): return try await tiny.recognize(samples, hints: hints)
+         case .fixed(let text): return text
+         case .custom(let transcribe): return try await transcribe(samples)
+         case .parakeet:
+@@ -172,6 +182,20 @@ enum Transcription: Equatable {
+     /// `leaving`: the model you left when this load was made (read then, so a load never waits for itself).
+     private func loadNow(after leaving: Task<Void, Never>?) async {
+         switch source {
++        case .tiny(let tiny):
++            let token = generation
++            onPhase(.loading)
++            await leaving?.value
++            guard token == generation else { return }
++            do {
++                try await tiny.prepare()
++                if token == generation { onPhase(.readyCPU) }
++            } catch {
++                guard token == generation else { return }
++                loadError = error
++                load = nil
++                onPhase(.failed)
++            }
+         case .fixed, .custom:
+             onPhase(.readyCPU)
+         case .parakeet(let folder):
+diff --git a/App/ThumbFreeApp.swift b/App/ThumbFreeApp.swift
+index af090fb..9ca29e5 100644
+--- a/App/ThumbFreeApp.swift
++++ b/App/ThumbFreeApp.swift
+@@ -10,7 +10,6 @@ struct ThumbFreeApp: App {
+     @State private var dictionary: DictionaryStore
+     @State private var settings: AppSettings
+     @State private var tab = RootTab.home
+-    @State private var welcome: Bool
+     @State private var showSession = false
+     @State private var commands: DarwinObserver?
+     @Environment(\.scenePhase) private var phase
+@@ -21,8 +20,6 @@ struct ThumbFreeApp: App {
+         _models = State(initialValue: models)
+         _dictionary = State(initialValue: dictionary)
+         _settings = State(initialValue: settings)
+-        _welcome = State(initialValue: !UserDefaults.standard.bool(forKey: WelcomeView.doneKey)) // after -TFResetState
+-        if !UserDefaults.standard.bool(forKey: WelcomeView.doneKey) { WelcomeView.restoreStep(model: models.active) }
+         // Keyboard commands are heard from launch on, not from the first scene: Start ThumbFree can launch the app in the
+         // background with no scene, and the keyboard's next tap must reach that session. With no session and the app
+         // not on screen, handleCommands() leaves a press on disk.
+@@ -31,21 +28,7 @@ struct ThumbFreeApp: App {
+ 
+     var body: some Scene {
+         WindowGroup {
+-            Group {
+-                if welcome {
+-                    WelcomeView(host: host, models: models) {
+-                        tab = .home
+-                        welcome = false
+-                    }
+-                } else {
+-                    RootView(host: host, models: models, dictionary: dictionary, settings: settings, tab: $tab) {
+-                        UserDefaults.standard.removeObject(forKey: WelcomeView.stepKey)
+-                        UserDefaults.standard.removeObject(forKey: WelcomeView.tripKey)
+-                        UserDefaults.standard.set(false, forKey: WelcomeView.doneKey)
+-                        welcome = true
+-                    }
+-                }
+-            }
++            VoiceHome(host: host, models: models, dictionary: dictionary)
+                 .fullScreenCover(isPresented: $showSession) {
+                     SessionScreen(status: host.status, returnTrip: host.returnTrip) {
+                         host.endSession()
+diff --git a/Intents/StartSessionIntent.swift b/Intents/StartSessionIntent.swift
+index 4951680..b459ca7 100644
+--- a/Intents/StartSessionIntent.swift
++++ b/Intents/StartSessionIntent.swift
+@@ -10,12 +10,14 @@ import AppIntents
+ /// This intent starts none, so iOS may stop the recording: Start ThumbFree then starts, stops within seconds, and
+ /// ThumbFree never opens.
+ struct StartSessionIntent: AudioRecordingIntent {
+-    static let title: LocalizedStringResource = "Start ThumbFree"
+-    static let description = IntentDescription("Turns on the microphone for dictation, so the ThumbFree keyboard starts listening at once.")
++    static let title: LocalizedStringResource = "Start VoiceType"
++    static let description = IntentDescription("Turns on the microphone for dictation, so the VoiceType keyboard starts listening at once.")
+     static let supportedModes: IntentModes = [.background, .foreground(.dynamic)]
++    #if compiler(>=6.4)
+     /// Only the app can start its session: from iOS 27 on, iOS runs this intent in the app, never in the widget extension.
+     @available(iOS 27.0, *)
+     static var allowedExecutionTargets: IntentExecutionTargets { .main }
++    #endif
+ 
+     /// Set by the app at launch: starts the session and says whether the microphone came on. Nil in the widget
+     /// extension, which shows the control; iOS 26 may still run the intent there, and it then opens ThumbFree.
+diff --git a/Keyboard/KeyboardView.swift b/Keyboard/KeyboardView.swift
+index 04b613e..4ee5094 100644
+--- a/Keyboard/KeyboardView.swift
++++ b/Keyboard/KeyboardView.swift
+@@ -50,6 +50,11 @@ struct KeyboardBar: View {
+                         .accessibilityIdentifier("keyboard.status")
+                     Spacer(minLength: 0)
+                 }
++                if model.status?.micOn == true {
++                    Button(action: model.endSession) { Image(systemName: "mic.slash.fill").frame(width: 38, height: 36) }
++                        .buttonStyle(.plain)
++                        .accessibilityLabel("Завершить сеанс микрофона")
++                }
+                 mic
+             }
+             .padding(.horizontal, 10)
+diff --git a/Shared/KeyboardClient.swift b/Shared/KeyboardClient.swift
+index 733cea6..205c19e 100644
+--- a/Shared/KeyboardClient.swift
++++ b/Shared/KeyboardClient.swift
+@@ -139,6 +139,7 @@ import UniformTypeIdentifiers
+         UIPasteboard.general.setItems([[UTType.plainText.identifier: item.text]], options: [.localOnly: true])
+     }
+ 
++    func endSession() { _ = write(.endSession, status?.takeID ?? UUID()) }
+     func dismiss() { chip = nil }
+ 
+     /// The keyboard came on screen. A take pinned before may belong to another field that reads the same: a web page
+diff --git a/ThumbFreeKit/Sources/TFCore/IPC/Messages.swift b/ThumbFreeKit/Sources/TFCore/IPC/Messages.swift
+index 97f237f..a869be3 100644
+--- a/ThumbFreeKit/Sources/TFCore/IPC/Messages.swift
++++ b/ThumbFreeKit/Sources/TFCore/IPC/Messages.swift
+@@ -39,7 +39,7 @@ public struct KeyboardCommand: Codable, Sendable, Equatable {
+         /// Not inserted: another field (documentID or contextHash differ), or no text proxy.
+         case insertionHeldBack
+         /// Asks the app to answer by writing status.json.
+-        case ping
++        case ping, endSession
+     }
+ 
+     public let id: UUID
+@@ -125,6 +125,6 @@ public struct OutboxItem: Codable, Sendable, Equatable {
+ 
+ /// Darwin notifications carry no data: they only say "read the files again".
+ public enum DarwinName {
+-    public static let command = "io.github.kabrapratik28.thumbfree.command"
+-    public static let status = "io.github.kabrapratik28.thumbfree.status"
++    public static let command = "io.github.maxryabov.voicetype.command"
++    public static let status = "io.github.maxryabov.voicetype.status"
+ }
+diff --git a/ThumbFreeKit/Sources/TFCore/Session/TakeReducer.swift b/ThumbFreeKit/Sources/TFCore/Session/TakeReducer.swift
+index 33b3c60..1df91c6 100644
+--- a/ThumbFreeKit/Sources/TFCore/Session/TakeReducer.swift
++++ b/ThumbFreeKit/Sources/TFCore/Session/TakeReducer.swift
+@@ -388,7 +388,7 @@ extension KeyboardCommand {
+         case .insertionConfirmed: return .insertion(takeID, .confirmed)
+         case .insertionUnverified: return .insertion(takeID, .unverified)
+         case .insertionHeldBack: return .insertion(takeID, .heldBack)
+-        case .ping: return nil
++        case .ping, .endSession: return nil
+         }
+     }
+ }
+diff --git a/ThumbFreeKit/Sources/TFCore/TFCore.swift b/ThumbFreeKit/Sources/TFCore/TFCore.swift
+index b3448cf..5ae41c8 100644
+--- a/ThumbFreeKit/Sources/TFCore/TFCore.swift
++++ b/ThumbFreeKit/Sources/TFCore/TFCore.swift
+@@ -1,8 +1,8 @@
+ /// Names that must match across the app, the keyboard and the entitlements.
+ public enum Brand {
+-    public static let appName = "ThumbFree"
+-    public static let bundleID = "io.github.kabrapratik28.thumbfree"
+-    public static let keyboardBundleID = "io.github.kabrapratik28.thumbfree.keyboard"
+-    public static let appGroupID = "group.io.github.kabrapratik28.thumbfree"
+-    public static let urlScheme = "thumbfree"
++    public static let appName = "VoiceType"
++    public static let bundleID = "io.github.maxryabov.voicetype"
++    public static let keyboardBundleID = "io.github.maxryabov.voicetype.keyboard"
++    public static let appGroupID = "group.io.github.maxryabov.voicetype"
++    public static let urlScheme = "voicetype"
+ }
+diff --git a/ThumbFreeKit/Sources/TFEngine/ParakeetEngine.swift b/ThumbFreeKit/Sources/TFEngine/ParakeetEngine.swift
+index 4849f0d..9c260c4 100644
+--- a/ThumbFreeKit/Sources/TFEngine/ParakeetEngine.swift
++++ b/ThumbFreeKit/Sources/TFEngine/ParakeetEngine.swift
+@@ -19,9 +19,9 @@ public struct EngineResult: Sendable, Equatable {
+ public actor ParakeetEngine {
+     public static let maxSamples = 240_000
+     static let samplesPerFrame = 1_280      // one Encoder frame is 80 ms
+-    static let log = Logger(subsystem: "io.github.kabrapratik28.thumbfree", category: "engine")
++    static let log = Logger(subsystem: "io.github.maxryabov.voicetype", category: "engine")
+ 
+-    private let queue = DispatchSerialQueue(label: "io.github.kabrapratik28.thumbfree.engine", qos: .userInitiated)
++    private let queue = DispatchSerialQueue(label: "io.github.maxryabov.voicetype.engine", qos: .userInitiated)
+     public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+ 
+     /// The compute units the current Encoder was loaded with, read from the loaded model itself rather than a
+diff --git a/ThumbFreeKit/Sources/TFEngine/SpeechCheck.swift b/ThumbFreeKit/Sources/TFEngine/SpeechCheck.swift
+index 54adc61..9d8e39d 100644
+--- a/ThumbFreeKit/Sources/TFEngine/SpeechCheck.swift
++++ b/ThumbFreeKit/Sources/TFEngine/SpeechCheck.swift
+@@ -12,9 +12,9 @@ import os
+ public actor SpeechCheck {
+     public static let modelName = "silero-vad-unified-256ms-v6.2.1.mlmodelc"
+     static let context = 64, block = 4_096, stateSize = 128
+-    private static let log = Logger(subsystem: "io.github.kabrapratik28.thumbfree", category: "speech-check")
++    private static let log = Logger(subsystem: "io.github.maxryabov.voicetype", category: "speech-check")
+ 
+-    private let queue = DispatchSerialQueue(label: "io.github.kabrapratik28.thumbfree.speech-check", qos: .userInitiated)
++    private let queue = DispatchSerialQueue(label: "io.github.maxryabov.voicetype.speech-check", qos: .userInitiated)
+     public nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+ 
+     /// The model and its arrays, allocated once and reused.
+diff --git a/Widgets/ThumbFreeControls.swift b/Widgets/ThumbFreeControls.swift
+index 233718f..d9bc3ab 100644
+--- a/Widgets/ThumbFreeControls.swift
++++ b/Widgets/ThumbFreeControls.swift
+@@ -10,7 +10,7 @@ struct ThumbFreeControls: WidgetBundle {
+ 
+ struct StartControl: ControlWidget {
+     var body: some ControlWidgetConfiguration {
+-        StaticControlConfiguration(kind: "io.github.kabrapratik28.thumbfree.start") {
++        StaticControlConfiguration(kind: "io.github.maxryabov.voicetype.start") {
+             ControlWidgetButton(action: StartSessionIntent()) {
+                 Label("Start ThumbFree", systemImage: "mic.fill")
+             }
+diff --git a/docs/contract.md b/docs/contract.md
+index 18a3664..b07dd77 100644
+--- a/docs/contract.md
++++ b/docs/contract.md
+@@ -332,3 +332,6 @@ The keyboard follows the field's `keyboardType` (`KeyboardKind`): email, web add
+ ### Suggestions, autocorrect, text replacements and smart punctuation
+ 
+ While typing, the bar's status place shows Apple's three suggestions (`SuggestionBarState.slots`; `Suggestion`, kind `.typed` in curly quotes, `.correction` lit in a capsule and read as selected, `.word`, `.undo`); the status shows until the first key, and again once the mic is used, the keyboard shows or a new field is focused (one that reports a `documentIdentifier`: fields without one cannot be told apart); the delivery chip, the recording line (while a take records) and the emoji search field still come first: the status place is shared, and suggestions show only once none of the three claims it. `Speller` (`Shared/Suggestions.swift`) asks `UITextChecker` (main actor, English (US), the word at the end of the last 100 characters before the caret, which rank its answers) and is warmed with one guess when the keyboard appears (a first completions call would block about 150 ms); `Speller.suggestions(before:after:corrects:)` returns the places and the word they are for (`token` when it is a text replacement's shortcut), and a tap or a correction replaces only that word, checked against the text first (a shortcut as a shortcut, `Typing.stillAt`, so one with digits or marks, "ty2" or "@@", can be tapped). The letters of a token that reads as a web address, an email address or a code (`Typing.isCode`: a digit, @ # _ / \, or a full stop between two letters or digits anywhere from the space before the caret to the space after it) are no word: no places and no correction there ("end.teh" stays too), though a text replacement's exact shortcut still becomes its phrase. A clear misspelling typed in this keyboard is corrected at its end (a space, a return, or . , ? ! ; :) by the lit place (`Speller.correction`), never where `FieldTraits.corrects` is false (autocorrection .no, web address and email fields), never while the delivery chip, the Search Emoji field or the recording line has the bar's place (nothing lit and no undo could show there, so a text replacement's shortcut stays too), and never before iOS has answered the keyboard's latest lexicon request (`LexiconRequests`: each request is numbered and an older one's answer is dropped; the older lexicon is cleared as a request starts, so the Dictionary's words go at once without Full Access); a lone "i" becomes "I", before a full stop too ("so do I.", as Apple writes it), and a letter typed right after that full stop puts the "i" back ("i.e."); a tapped suggestion replaces the word and adds a space, a space typed next is dropped and a punctuation mark takes the space's place; a delete right after a correction offers the typed word back in the first place (`.undo`, "Undo correction, <word>"), which a tap restores without a space. The keyboard forgets the word being typed and the undo (`endTyping`) when it shows, the mic is used, a take's text or an emoji goes in, or the text changes from outside; a caret move clears it too, through `fieldChanged()` (the same hook that ends Search Emoji and a double space on a caret move with no text change), which also clears the last correction and its undo on every notice, even one that leaves the same end of text; Insert here, Copy and Dismiss bring the places up to date (the chip's buttons go through the keyboard controller). Words kept (an undo, or the typed word tapped in its quotes) are never corrected or expanded again: `TFLearnedWords` in the keyboard's own `UserDefaults.standard` (as keys, `Typing.key`: lowercased, with the straight apostrophe, so a word kept with ’ is the word typed with '; newest last, at most 1,000; not `UITextChecker.learnWord`, which writes to the system's shared keyboard folder); never logged, never in the App Group. iOS's supplementary lexicon (text replacements, contacts' words) is read each time the keyboard shows; its completion runs on a background queue although `UILexicon` is marked main-actor, so it hops to the main actor. A replacement's shortcut is matched whole at the caret, in any case, digits and marks included; the lexicon's words are never corrected, are offered, and are what a near miss becomes. The lexicon keeps every text replacement, and `Lexicon.limit` (10,000) caps only the contacts' words; its keys are `Typing.key` too, and its words are indexed by first letter when it is made (`Lexicon.words(startingWith:)`). The user's own words (kept, contacts', the Dictionary's) are never corrected, also with 's, ’s or s after them (`Speller.isUsers`: "Zakroff's" stays), except that such a word with a bare s the dictionary does not know becomes its own possessive (`Speller.possessive(of:)`: "zakroffs" is "Zakroff’s", with the field's apostrophe), unless the lexicon writes it in capitals (an acronym, whose s makes a plural: "gpus" stays beside the Dictionary's "GPU"); a near miss (`Edits.nearest`) is never a word the typed one starts with (that word with an ending), keeps the first letter unless the first two were swapped ("ukbernetes": Kubernetes), and is looked for only among the user's words with the typed word's first or second letter; the user's words are offered from the third typed letter (before that, Apple's words fill the places). Typing stays instant: Apple's completions of the typed word are asked only when the rule or an empty place needs them (a typo's correction and its completions usually fill the places), and a one-edit near miss is ruled out without the edit table where it can be (`SuggestionsTests.typingStaysInstant` holds the time per key at 10,000 lexicon entries, 1,000 kept words and 300 Dictionary entries). ThumbFree's Dictionary is shared with the keyboard as `TFDictionary` (an array of entries) in the App Group, written by `DictionaryStore` at launch and on each change and read by the keyboard with Full Access; its words join the lexicon's. Smart punctuation is the keyboard's (iOS's text views leave it to a custom keyboard): curly quotes and a dash for two hyphens where `FieldTraits.smartPunctuation` allows (not in web address, email and ASCII fields unless they ask), and `FieldTraits.shiftExpected` keeps a sentence's capital after an opening quote or bracket. Debug only: `-TFAutocorrect NO` turns the try screen's box's autocorrection off, and a `-TFResetState YES` launch writes `TFKeyboardReset` (a token) to the App Group so the keyboard forgets its kept words. No log line is added. UI-test identifiers: `keyboard.suggestion.0`, `.1`, `.2`.
++
++## VoiceType 0.2
++The VoiceType host skips persistent take and audio creation. It clears the delivery outbox on launch and when the take ends, including timeout. There is no history fallback. An interrupted write may remain until next launch. An endSession command expires after five seconds. Quick stop releases capture after the tail and requests background time to finish delivery. The optional warm session expires after 30 seconds. TinyASR consumes mono 16 kHz blocks via the file API, with one language (ru). Switching engines is disabled during capture or delivery.
+diff --git a/project.yml b/project.yml
+index 8ae7fd1..4d79095 100644
+--- a/project.yml
++++ b/project.yml
+@@ -20,8 +20,8 @@ settings:
+     ENABLE_USER_SCRIPT_SANDBOXING: YES
+     # The store version: every target's CFBundleShortVersionString and CFBundleVersion come from these two (the
+     # extensions must match the app). Raise CURRENT_PROJECT_VERSION for each upload, MARKETING_VERSION for each release.
+-    MARKETING_VERSION: "1.1"
+-    CURRENT_PROJECT_VERSION: "10"
++    MARKETING_VERSION: "0.2.0"
++    CURRENT_PROJECT_VERSION: "1"
+   configs:
+     # TF_AUTO_RETURN turns on automatic return: the keyboard finds the app being typed in through a private UIKit
+     # interface, the keyboard arbiter (Keyboard/HostArbiter*), and the app then opens that app's own URL scheme. On in
+@@ -30,8 +30,8 @@ settings:
+     # settings below minus DEBUG. tools/store-check.sh reads that block: with the flag in Release, it expects exactly
+     # automatic return's private names and fails on any other; without it, it fails on any private name.
+     debug:
+-      SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG TF_AUTO_RETURN
+-      GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) DEBUG=1 TF_AUTO_RETURN=1"
++      SWIFT_ACTIVE_COMPILATION_CONDITIONS: DEBUG
++      GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) DEBUG=1"
+ packages:
+   ThumbFreeKit:
+     path: ThumbFreeKit
+@@ -41,8 +41,20 @@ targets:
+   ThumbFree:
+     type: application
+     platform: iOS
+-    sources: [App, Shared, Intents]
++    sources:
++      - App
++      - Shared
++      - Intents
++      - path: en-ru-uk.tzf
++        buildPhase: resources
++      - path: silero_vad.onnx
++        buildPhase: resources
++      - path: Notices
++        type: folder
++        buildPhase: resources
+     dependencies:
++      - framework: CTinyASR.xcframework
++        embed: false
+       - package: ThumbFreeKit
+         product: TFCore
+       - package: ThumbFreeKit
+@@ -52,7 +64,7 @@ targets:
+     info:
+       path: App/Info.plist
+       properties:
+-        CFBundleDisplayName: ThumbFree
++        CFBundleDisplayName: VoiceType
+         CFBundleShortVersionString: $(MARKETING_VERSION)
+         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+         ITSAppUsesNonExemptEncryption: false # HTTPS only (the model download)
+@@ -60,20 +72,20 @@ targets:
+         UIBackgroundModes: [audio]
+         NSMicrophoneUsageDescription: "ThumbFree turns your speech into text on this iPhone. Audio never leaves it."
+         CFBundleURLTypes:
+-          - CFBundleURLName: io.github.kabrapratik28.thumbfree
+-            CFBundleURLSchemes: [thumbfree]
++          - CFBundleURLName: io.github.maxryabov.voicetype
++            CFBundleURLSchemes: [voicetype]
+         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+         TFBackgroundInference: false
+     entitlements:
+       path: App/ThumbFree.entitlements
+       properties:
+-        com.apple.security.application-groups: [group.io.github.kabrapratik28.thumbfree]
++        com.apple.security.application-groups: [group.io.github.maxryabov.voicetype]
+         # Self-service: more memory headroom for the ~450 MB model on older iPhones (iOS 27 counts Neural Engine memory
+         # against the app). Background Inference is not added until Apple grants it.
+-        com.apple.developer.kernel.increased-memory-limit: true
++        # Standard memory limits for development provisioning.
+     settings:
+       base:
+-        PRODUCT_BUNDLE_IDENTIFIER: io.github.kabrapratik28.thumbfree
++        PRODUCT_BUNDLE_IDENTIFIER: io.github.maxryabov.voicetype
+         # iPhone only: xcodegen's iOS preset writes "1,2" into every target, over the project's "1".
+         TARGETED_DEVICE_FAMILY: "1"
+   ThumbFreeKeyboard:
+@@ -86,7 +98,7 @@ targets:
+     info:
+       path: Keyboard/Info.plist
+       properties:
+-        CFBundleDisplayName: ThumbFree
++        CFBundleDisplayName: VoiceType
+         CFBundleShortVersionString: $(MARKETING_VERSION)
+         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+         NSExtension:
+@@ -100,10 +112,10 @@ targets:
+     entitlements:
+       path: Keyboard/Keyboard.entitlements
+       properties:
+-        com.apple.security.application-groups: [group.io.github.kabrapratik28.thumbfree]
++        com.apple.security.application-groups: [group.io.github.maxryabov.voicetype]
+     settings:
+       base:
+-        PRODUCT_BUNDLE_IDENTIFIER: io.github.kabrapratik28.thumbfree.keyboard
++        PRODUCT_BUNDLE_IDENTIFIER: io.github.maxryabov.voicetype.keyboard
+         TARGETED_DEVICE_FAMILY: "1"
+         # HostArbiter.swift calls the Objective-C shim that reads the private arbiter; the header is empty without
+         # TF_AUTO_RETURN.
+@@ -115,14 +127,14 @@ targets:
+     info:
+       path: Widgets/Info.plist
+       properties:
+-        CFBundleDisplayName: ThumbFree
++        CFBundleDisplayName: VoiceType
+         CFBundleShortVersionString: $(MARKETING_VERSION)
+         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+         NSExtension:
+           NSExtensionPointIdentifier: com.apple.widgetkit-extension
+     settings:
+       base:
+-        PRODUCT_BUNDLE_IDENTIFIER: io.github.kabrapratik28.thumbfree.widgets
++        PRODUCT_BUNDLE_IDENTIFIER: io.github.maxryabov.voicetype.widgets
+         TARGETED_DEVICE_FAMILY: "1"
+   ThumbFreeTests:
+     type: bundle.unit-test

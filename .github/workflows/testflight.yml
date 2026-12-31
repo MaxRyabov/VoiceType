@@ -1,0 +1,88 @@
+name: VoiceType TestFlight
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/testflight.yml', 'ci/archive.sh']
+  workflow_dispatch:
+    inputs:
+      upload:
+        description: Upload to internal TestFlight
+        type: boolean
+        default: false
+permissions:
+  contents: read
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+jobs:
+  archive:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: bash ci/build.sh
+      - run: bash ci/archive.sh
+      - if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-${{ github.run_attempt }}
+          path: build/VoiceType.zip
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  distribute:
+    needs: archive
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.upload && github.repository == 'MaxRyabov/VoiceType'
+    runs-on: macos-26
+    timeout-minutes: 25
+    environment: testflight
+    permissions:
+      actions: read
+    steps:
+      - name: Retrieve archive from this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "archive-$GITHUB_RUN_ATTEMPT"
+          ditto -x -k VoiceType.zip .
+          test -d VoiceType.xcarchive/Products/Applications/ThumbFree.app
+      - name: Cloud sign and upload
+        shell: bash
+        env:
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          ASC_KEY_ID: ${{ vars.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || { echo "Check APPLE_TEAM_ID"; exit 1; }
+          [[ "$ASC_KEY_ID" =~ ^[A-Z0-9]{10}$ ]] || { echo "Check ASC_KEY_ID"; exit 1; }
+          [[ "$ASC_ISSUER_ID" =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]] || { echo "Check ASC_ISSUER_ID"; exit 1; }
+          : "${ASC_PRIVATE_KEY:?Missing ASC_PRIVATE_KEY}"
+          work=$(mktemp -d "$RUNNER_TEMP/asc.XXXXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          key="$work/AuthKey_$ASC_KEY_ID.p8"
+          printf '%s\n' "$ASC_PRIVATE_KEY" > "$key"
+          unset ASC_PRIVATE_KEY
+          openssl pkey -in "$key" -noout -passin pass: 2>/dev/null || { echo "Invalid p8"; exit 1; }
+          opts="$work/export.plist"
+          plutil -create xml1 "$opts"
+          plutil -insert teamID -string "$APPLE_TEAM_ID" "$opts"
+          plutil -insert method -string app-store-connect "$opts"
+          plutil -insert destination -string upload "$opts"
+          plutil -insert signingStyle -string automatic "$opts"
+          plutil -insert manageAppVersionAndBuildNumber -bool NO "$opts"
+          plutil -insert testFlightInternalTestingOnly -bool YES "$opts"
+          plutil -insert uploadSymbols -bool YES "$opts"
+          if ! xcodebuild -exportArchive -archivePath VoiceType.xcarchive -exportPath "$work/export" \
+            -exportOptionsPlist "$opts" -allowProvisioningUpdates \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyPath "$key" > "$work/export.log" 2>&1; then
+            echo "::error::Export failed. Check App IDs, App Group, app record, agreements and cloud signing permissions."
+            grep -Eio 'ITMS-[0-9]+|HTTP [45][0-9]{2}' "$work/export.log" | sort -u || true
+            exit 1
+          fi
